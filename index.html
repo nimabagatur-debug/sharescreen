@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Screen share</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0a0d18;--panel:#141a2e;--ink:#eef2ff;--mut:#9aa6c8;--acc:#3b6bff;--red:#ff4d5e;--ok:#2fd27a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif}
+h1{font:600 clamp(28px,5vw,44px)/1.05 "Space Grotesk",sans-serif;margin:0 0 6px}
+main{max-width:1100px;margin:0 auto;padding:24px 16px 48px}
+p{color:var(--mut);margin:0 0 18px}
+.tabs{display:flex;gap:8px;margin:18px 0}
+.tabs button{flex:1}
+button{font:600 16px Inter,sans-serif;min-height:48px;padding:0 20px;border-radius:10px;border:0;background:var(--panel);color:var(--ink);cursor:pointer}
+button.on,button.pri{background:var(--acc)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.card{background:var(--panel);border-radius:14px;padding:20px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+input{font:600 22px "Space Grotesk",sans-serif;letter-spacing:.2em;min-height:52px;padding:0 14px;border-radius:10px;border:2px solid #2a3355;background:#0a0d18;color:var(--ink);width:11ch;text-align:center}
+.code{font:600 clamp(40px,10vw,72px)/1 "Space Grotesk",sans-serif;letter-spacing:.12em;color:#fff}
+.st{font-size:14px;color:var(--mut);margin-top:12px}
+.st b{color:var(--ok)}
+.st.err b{color:var(--red)}
+.stage{position:relative;margin-top:16px;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:16/9}
+video{width:100%;height:100%;display:block;object-fit:contain;background:#000}
+.over{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);font-size:15px;text-align:center;padding:20px}
+.hide{display:none!important}
+.tips{margin-top:20px;font-size:14px;color:var(--mut)}
+.tips li{margin-bottom:6px}
+label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
+</style>
+</head>
+<body>
+<main>
+<h1>Screen share</h1>
+<p>One person shares a screen or tab and the other watches it live in their browser. No install needed.</p>
+
+<div class="tabs">
+  <button id="tShare" class="on">Share my screen</button>
+  <button id="tWatch">Watch</button>
+</div>
+
+<section id="pShare" class="card">
+  <div class="row">
+    <button id="bStart" class="pri">Start sharing</button>
+    <button id="bStop" disabled>Stop</button>
+    <label><input type="checkbox" id="hq" checked style="width:auto;min-height:0"> High quality (sports)</label>
+  </div>
+  <div id="codeBox" class="hide" style="margin-top:18px">
+    <div class="st">Give this code to the viewer</div>
+    <div class="code" id="myCode">------</div>
+  </div>
+  <div class="st" id="sStat">Ready. Use desktop Chrome or Edge. Choose a <b>tab</b> and tick “Share tab audio”.</div>
+  <div class="stage"><video id="vLocal" autoplay muted playsinline></video><div class="over" id="oLocal">Your preview appears here</div></div>
+</section>
+
+<section id="pWatch" class="card hide">
+  <div class="row">
+    <input id="inCode" inputmode="numeric" maxlength="6" placeholder="123456" aria-label="Share code">
+    <button id="bJoin" class="pri">Watch</button>
+    <button id="bUnmute" class="hide">Turn sound on</button>
+    <button id="bFull" class="hide">Full screen</button>
+  </div>
+  <div class="st" id="wStat">Enter the 6-digit code from the person sharing.</div>
+  <div class="stage" id="stage"><video id="vRemote" autoplay playsinline muted></video><div class="over" id="oRemote">Waiting for stream</div></div>
+</section>
+
+<ul class="tips">
+  <li>Sharing works on desktop Chrome, Edge or Firefox. Phones can watch but can't share.</li>
+  <li>For video with sound, share a browser <b>tab</b> (not the whole screen) and tick “Share tab audio”.</li>
+  <li>If the video is black, turn off “Use graphics acceleration” in the sharer's browser settings and restart it.</li>
+</ul>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+{
+const ICE={iceServers:[
+  {urls:'stun:stun.cloudflare.com:3478'},
+  {urls:'stun:stun.miwifi.com:3478'},
+  {urls:'stun:stun.l.google.com:19302'}
+  // Add a TURN server here for strict networks, e.g.
+  // {urls:'turn:your.server:3478',username:'u',credential:'p'}
+]};
+const PREFIX='tjshare-';
+const $=id=>document.getElementById(id);
+let peer=null,stream=null,viewers=new Map();
+
+function tab(share){
+  $('tShare').classList.toggle('on',share);$('tWatch').classList.toggle('on',!share);
+  $('pShare').classList.toggle('hide',!share);$('pWatch').classList.toggle('hide',share);
+}
+$('tShare').onclick=()=>tab(true);
+$('tWatch').onclick=()=>tab(false);
+
+function stat(el,msg,err){el.innerHTML=msg;el.classList.toggle('err',!!err)}
+
+/* ---------- Sharer ---------- */
+async function startShare(){
+  const hq=$('hq').checked;
+  try{
+    stream=await navigator.mediaDevices.getDisplayMedia({
+      video:{frameRate:{ideal:hq?30:15},width:{ideal:1920},height:{ideal:1080}},
+      audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}
+    });
+  }catch(e){stat($('sStat'),'Sharing was cancelled or blocked: '+e.message,true);return}
+  const vt=stream.getVideoTracks()[0];
+  if(vt&&'contentHint' in vt)vt.contentHint=hq?'motion':'detail';
+  vt.onended=stopShare;
+  $('vLocal').srcObject=stream;$('oLocal').classList.add('hide');
+  const hasAudio=stream.getAudioTracks().length>0;
+  openPeer(hq,hasAudio,0);
+  $('bStart').disabled=true;$('bStop').disabled=false;
+}
+function openPeer(hq,hasAudio,tries){
+  const code=String(Math.floor(100000+Math.random()*900000));
+  peer=new Peer(PREFIX+code,{config:ICE});
+  peer.on('open',()=>{
+    $('myCode').textContent=code;$('codeBox').classList.remove('hide');
+    stat($('sStat'),'<b>Live.</b> Waiting for viewers. '+(hasAudio?'Audio is on.':'No audio. Share a tab and tick “Share tab audio”.'));
+  });
+  peer.on('connection',conn=>{
+    conn.on('open',()=>{
+      const call=peer.call(conn.peer,stream);
+      viewers.set(conn.peer,call);
+      setBitrate(call,hq);
+      upd();
+      const drop=()=>{viewers.delete(conn.peer);upd()};
+      conn.on('close',drop);call.on('close',drop);call.on('error',drop);
+    });
+  });
+  peer.on('error',e=>{
+    if(e.type==='unavailable-id'&&tries<3){peer.destroy();openPeer(hq,hasAudio,tries+1);return}
+    stat($('sStat'),'Connection error: '+e.type,true);
+  });
+  peer.on('disconnected',()=>{try{peer.reconnect()}catch(_){}});
+}
+function setBitrate(call,hq){
+  const t=setInterval(()=>{
+    const pc=call.peerConnection;if(!pc)return;
+    if(pc.connectionState==='connected'){
+      clearInterval(t);
+      pc.getSenders().forEach(s=>{
+        if(!s.track||s.track.kind!=='video')return;
+        const p=s.getParameters();if(!p.encodings||!p.encodings.length)p.encodings=[{}];
+        p.encodings[0].maxBitrate=hq?6000000:2000000;
+        p.degradationPreference=hq?'maintain-framerate':'balanced';
+        s.setParameters(p).catch(()=>{});
+      });
+    }
+    if(['failed','closed'].includes(pc.connectionState))clearInterval(t);
+  },500);
+}
+function upd(){
+  const n=viewers.size;
+  stat($('sStat'),'<b>Live.</b> '+n+' viewer'+(n===1?'':'s')+' watching.');
+}
+function stopShare(){
+  viewers.forEach(c=>c.close());viewers.clear();
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  if(peer)peer.destroy();peer=null;
+  $('vLocal').srcObject=null;$('oLocal').classList.remove('hide');
+  $('codeBox').classList.add('hide');
+  $('bStart').disabled=false;$('bStop').disabled=true;
+  stat($('sStat'),'Stopped.');
+}
+$('bStart').onclick=startShare;
+$('bStop').onclick=stopShare;
+
+/* ---------- Viewer ---------- */
+function join(){
+  const code=$('inCode').value.replace(/\D/g,'');
+  if(code.length!==6){stat($('wStat'),'Enter all 6 digits.',true);return}
+  if(peer)peer.destroy();
+  $('bJoin').disabled=true;
+  stat($('wStat'),'Connecting…');
+  peer=new Peer({config:ICE});
+  peer.on('open',()=>{
+    const conn=peer.connect(PREFIX+code,{reliable:true});
+    conn.on('close',()=>{stat($('wStat'),'The share has ended.',true);$('bJoin').disabled=false;$('oRemote').classList.remove('hide')});
+    setTimeout(()=>{if(!$('vRemote').srcObject){stat($('wStat'),'No answer. Check the code, or the network may need a TURN server.',true);$('bJoin').disabled=false}},15000);
+  });
+  peer.on('call',call=>{
+    call.answer();
+    call.on('stream',s=>{
+      const v=$('vRemote');v.srcObject=s;v.play().catch(()=>{});
+      $('oRemote').classList.add('hide');
+      $('bUnmute').classList.toggle('hide',!s.getAudioTracks().length);
+      $('bFull').classList.remove('hide');
+      stat($('wStat'),'<b>Watching.</b> Tap “Turn sound on” for audio.');
+    });
+    call.on('close',()=>{stat($('wStat'),'The share has ended.',true);$('bJoin').disabled=false});
+  });
+  peer.on('error',e=>{
+    stat($('wStat'),e.type==='peer-unavailable'?'No share with that code. Check the code.':'Connection error: '+e.type,true);
+    $('bJoin').disabled=false;
+  });
+}
+$('bJoin').onclick=join;
+$('inCode').addEventListener('keydown',e=>{if(e.key==='Enter')join()});
+$('bUnmute').onclick=()=>{const v=$('vRemote');v.muted=!v.muted;v.play().catch(()=>{});$('bUnmute').textContent=v.muted?'Turn sound on':'Mute'};
+$('bFull').onclick=()=>{
+  const v=$('vRemote'),st=$('stage');
+  if(v.webkitEnterFullscreen&&!st.requestFullscreen){v.webkitEnterFullscreen();return}
+  (st.requestFullscreen?st.requestFullscreen():v.webkitEnterFullscreen&&v.webkitEnterFullscreen())?.catch?.(()=>{});
+};
+const h=location.hash.slice(1);if(/^\d{6}$/.test(h)){tab(false);$('inCode').value=h}
+}
+</script>
+</body>
+</html>
