@@ -80,15 +80,30 @@ label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 {
-/* TURN relay: needed when the two people are on different networks
-   (mobile data, CGNAT, China). Fill in your own server or a Metered.ca account. */
-const TURN={urls:'',username:'',credential:''};
-const ICE={iceServers:[
+/* Free hosted relay (Metered Open Relay, 20 GB/month free, works on ports 80/443).
+   Sign up free at metered.ca/tools/openrelay, then paste your app name and API key. */
+const METERED_APP='shareto';
+const METERED_KEY='5567448b2bb8493085444a38f0c89662605c';
+const STUN=[
   {urls:'stun:stun.cloudflare.com:3478'},
   {urls:'stun:stun.miwifi.com:3478'},
   {urls:'stun:stun.l.google.com:19302'}
-].concat(TURN.urls?[{urls:TURN.urls.split(',').map(s=>s.trim()),username:TURN.username,credential:TURN.credential}]:[])};
-const NEED_TURN='Video could not connect directly between your networks. The page needs a TURN relay server (see setup note).';
+];
+let ICE={iceServers:STUN},iceReady=null;
+function loadIce(){
+  if(iceReady)return iceReady;
+  iceReady=(async()=>{
+    if(!METERED_APP||!METERED_KEY)return;
+    try{
+      const r=await fetch('https://'+METERED_APP+'.metered.live/api/v1/turn/credentials?apiKey='+encodeURIComponent(METERED_KEY));
+      const list=await r.json();
+      if(Array.isArray(list)&&list.length)ICE={iceServers:STUN.concat(list)};
+    }catch(e){console.warn('Relay credentials failed',e)}
+  })();
+  return iceReady;
+}
+loadIce();
+const NEED_TURN='Video could not connect between your networks. The relay key is missing or the relay is unreachable.';
 function watchIce(call,onFail,onOk){
   let t=setInterval(()=>{
     const pc=call.peerConnection;if(!pc)return;
@@ -128,6 +143,7 @@ async function startShare(){
   vt.onended=stopShare;
   $('vLocal').srcObject=stream;$('oLocal').classList.add('hide');
   const hasAudio=stream.getAudioTracks().length>0;
+  await loadIce();
   openPeer(hq,hasAudio,0);
   $('bStart').disabled=true;$('bStop').disabled=false;
 }
@@ -163,7 +179,7 @@ function setBitrate(call,hq){
       pc.getSenders().forEach(s=>{
         if(!s.track||s.track.kind!=='video')return;
         const p=s.getParameters();if(!p.encodings||!p.encodings.length)p.encodings=[{}];
-        p.encodings[0].maxBitrate=hq?6000000:2000000;
+        p.encodings[0].maxBitrate=hq?3000000:1200000;
         p.degradationPreference=hq?'maintain-framerate':'balanced';
         s.setParameters(p).catch(()=>{});
       });
@@ -188,12 +204,13 @@ $('bStart').onclick=startShare;
 $('bStop').onclick=stopShare;
 
 /* ---------- Viewer ---------- */
-function join(){
+async function join(){
   const code=$('inCode').value.replace(/\D/g,'');
   if(code.length!==6){stat($('wStat'),'Enter all 6 digits.',true);return}
   if(peer)peer.destroy();
   $('bJoin').disabled=true;
   stat($('wStat'),'Connecting…');
+  await loadIce();
   peer=new Peer({config:ICE});
   let opened=false,gotCall=false;
   setTimeout(()=>{if(!opened){stat($('wStat'),'Cannot reach the connection server (0.peerjs.com). It may be blocked on this network or in this country.',true);$('bJoin').disabled=false}},10000);
