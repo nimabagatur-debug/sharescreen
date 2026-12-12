@@ -80,13 +80,27 @@ label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 {
+/* TURN relay: needed when the two people are on different networks
+   (mobile data, CGNAT, China). Fill in your own server or a Metered.ca account. */
+const TURN={urls:'',username:'',credential:''};
 const ICE={iceServers:[
   {urls:'stun:stun.cloudflare.com:3478'},
   {urls:'stun:stun.miwifi.com:3478'},
   {urls:'stun:stun.l.google.com:19302'}
-  // Add a TURN server here for strict networks, e.g.
-  // {urls:'turn:your.server:3478',username:'u',credential:'p'}
-]};
+].concat(TURN.urls?[{urls:TURN.urls.split(',').map(s=>s.trim()),username:TURN.username,credential:TURN.credential}]:[])};
+const NEED_TURN='Video could not connect directly between your networks. The page needs a TURN relay server (see setup note).';
+function watchIce(call,onFail,onOk){
+  let t=setInterval(()=>{
+    const pc=call.peerConnection;if(!pc)return;
+    clearInterval(t);
+    const chk=()=>{
+      const s=pc.iceConnectionState;
+      if(s==='failed')onFail();
+      if(s==='connected'||s==='completed')onOk&&onOk();
+    };
+    pc.addEventListener('iceconnectionstatechange',chk);chk();
+  },200);
+}
 const PREFIX='tjshare-';
 const $=id=>document.getElementById(id);
 let peer=null,stream=null,viewers=new Map();
@@ -130,6 +144,7 @@ function openPeer(hq,hasAudio,tries){
       viewers.set(conn.peer,call);
       setBitrate(call,hq);
       upd();
+      watchIce(call,()=>{viewers.delete(conn.peer);stat($('sStat'),'<b>Live.</b> A viewer tried to join but the connection failed. A TURN server is needed.',true)});
       const drop=()=>{viewers.delete(conn.peer);upd()};
       conn.on('close',drop);call.on('close',drop);call.on('error',drop);
     });
@@ -180,12 +195,19 @@ function join(){
   $('bJoin').disabled=true;
   stat($('wStat'),'Connecting…');
   peer=new Peer({config:ICE});
+  let opened=false,gotCall=false;
+  setTimeout(()=>{if(!opened){stat($('wStat'),'Cannot reach the connection server (0.peerjs.com). It may be blocked on this network or in this country.',true);$('bJoin').disabled=false}},10000);
   peer.on('open',()=>{
+    opened=true;
+    stat($('wStat'),'Server reached. Asking the sharer…');
     const conn=peer.connect(PREFIX+code,{reliable:true});
     conn.on('close',()=>{stat($('wStat'),'The share has ended.',true);$('bJoin').disabled=false;$('oRemote').classList.remove('hide')});
-    setTimeout(()=>{if(!$('vRemote').srcObject){stat($('wStat'),'No answer. Check the code, or the network may need a TURN server.',true);$('bJoin').disabled=false}},15000);
+    setTimeout(()=>{if(!gotCall){stat($('wStat'),'The sharer did not answer. The direct link between your networks is blocked, so a TURN server is needed.',true);$('bJoin').disabled=false}},15000);
   });
   peer.on('call',call=>{
+    gotCall=true;
+    stat($('wStat'),'Sharer found. Connecting video…');
+    watchIce(call,()=>{stat($('wStat'),NEED_TURN,true);$('bJoin').disabled=false});
     call.answer();
     call.on('stream',s=>{
       const v=$('vRemote');v.srcObject=s;v.play().catch(()=>{});
