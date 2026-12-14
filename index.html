@@ -33,6 +33,10 @@ video{width:100%;height:100%;display:block;object-fit:contain;background:#000}
 .tips{margin-top:20px;font-size:14px;color:var(--mut)}
 .tips li{margin-bottom:6px}
 label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
+button.ctl{background:#5a2bd6}button.ctl.live{background:var(--red)}
+.stage.controlling{outline:3px solid var(--red);cursor:crosshair}
+.stage.controlling video{touch-action:none}
+.ctlbadge{position:absolute;top:10px;left:10px;background:var(--red);color:#fff;font-size:13px;font-weight:600;padding:4px 10px;border-radius:6px}
 </style>
 </head>
 <body>
@@ -49,8 +53,12 @@ label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
   <div class="row">
     <button id="bStart" class="pri">Start sharing</button>
     <button id="bStop" disabled>Stop</button>
-    <label><input type="checkbox" id="hq" checked style="width:auto;min-height:0"> High quality (sports)</label>
+    <label for="q">Quality</label><select id="q" style="font:600 16px Inter,sans-serif;min-height:48px;padding:0 12px;border-radius:10px;border:2px solid #2a3355;background:#0a0d18;color:var(--ink)"><option value="save">Data saver: 720p, 1.5 Mbps</option><option value="good" selected>Good: 1080p, 4 Mbps</option><option value="best">Best: 1080p, 8 Mbps</option></select>
   </div>
+  <div class="row" style="margin-top:10px">
+    <button id="bAllow" class="ctl" disabled>Allow remote control</button>
+  </div>
+  <div class="st" id="cStat">Remote control: off. To use it, run the control helper on this PC and share the <b>entire screen</b>.</div>
   <div id="codeBox" class="hide" style="margin-top:18px">
     <div class="st">Give this code to the viewer</div>
     <div class="code" id="myCode">------</div>
@@ -65,15 +73,18 @@ label{font-size:14px;color:var(--mut);display:flex;gap:8px;align-items:center}
     <button id="bJoin" class="pri">Watch</button>
     <button id="bUnmute" class="hide">Turn sound on</button>
     <button id="bFull" class="hide">Full screen</button>
+    <button id="bCtl" class="ctl hide">Take control</button>
   </div>
   <div class="st" id="wStat">Enter the 6-digit code from the person sharing.</div>
-  <div class="stage" id="stage"><video id="vRemote" autoplay playsinline muted></video><div class="over" id="oRemote">Waiting for stream</div></div>
+  <div class="st" id="qStat" style="font-variant-numeric:tabular-nums"></div>
+  <div class="stage" id="stage"><video id="vRemote" autoplay playsinline muted></video><div class="over" id="oRemote">Waiting for stream</div><div class="ctlbadge hide" id="ctlBadge">Controlling</div></div>
 </section>
 
 <ul class="tips">
   <li>Sharing works on desktop Chrome, Edge or Firefox. Phones can watch but can't share.</li>
   <li>For video with sound, share a browser <b>tab</b> (not the whole screen) and tick “Share tab audio”.</li>
   <li>If the video is black, turn off “Use graphics acceleration” in the sharer's browser settings and restart it.</li>
+  <li>Remote control: the sharer runs <b>tjshare_helper.py</b>, shares the <b>entire screen</b>, then clicks “Allow remote control”. Press <b>Ctrl+Alt+Q</b> on the shared PC to stop control at any time.</li>
 </ul>
 </main>
 
@@ -117,8 +128,84 @@ function watchIce(call,onFail,onOk){
   },200);
 }
 const PREFIX='tjshare-';
+/* quality presets */
+const QUAL={
+  save:{w:1280,h:720,fps:30,br:1500000,hint:'motion',deg:'balanced'},
+  good:{w:1920,h:1080,fps:30,br:4000000,hint:'',deg:'balanced'},
+  best:{w:1920,h:1080,fps:30,br:8000000,hint:'detail',deg:'maintain-resolution'}
+};
+/* prefer VP9, then H264 (sharper than VP8 at the same bitrate) */
+function preferCodec(sdp){
+  try{
+    const lines=sdp.split('\r\n');
+    const mi=lines.findIndex(l=>l.startsWith('m=video'));
+    if(mi<0)return sdp;
+    const pt=name=>lines.filter(l=>new RegExp('^a=rtpmap:\\d+ '+name+'/','i').test(l)).map(l=>l.match(/^a=rtpmap:(\d+)/)[1]);
+    const want=[...pt('VP9'),...pt('H264')];
+    if(!want.length)return sdp;
+    const parts=lines[mi].split(' '),head=parts.slice(0,3),pts=parts.slice(3);
+    const first=want.filter(p=>pts.includes(p));
+    lines[mi]=head.concat(first,pts.filter(p=>!first.includes(p))).join(' ');
+    return lines.join('\r\n');
+  }catch(_){return sdp}
+}
+/* viewer: live quality readout */
+let statsTimer=0;
+function startStats(call){
+  clearInterval(statsTimer);
+  let lastB=0,lastT=0;
+  statsTimer=setInterval(async()=>{
+    const pc=call.peerConnection;
+    if(!pc||pc.connectionState==='closed'){clearInterval(statsTimer);return}
+    const r=await pc.getStats();let v=null,pair=null,cands={},codecs={};
+    r.forEach(s=>{
+      if(s.type==='inbound-rtp'&&s.kind==='video')v=s;
+      if(s.type==='candidate-pair'&&s.state==='succeeded'&&(s.nominated||s.selected))pair=s;
+      if(s.type==='local-candidate'||s.type==='remote-candidate')cands[s.id]=s;
+      if(s.type==='codec')codecs[s.id]=s;
+    });
+    if(!v)return;
+    const kbps=lastT?Math.round((v.bytesReceived-lastB)*8/(v.timestamp-lastT)):0;
+    lastB=v.bytesReceived;lastT=v.timestamp;
+    const lost=v.packetsLost||0,tot=(v.packetsReceived||0)+lost,loss=tot?(lost/tot*100).toFixed(1):'0';
+    const relay=pair&&[cands[pair.localCandidateId],cands[pair.remoteCandidateId]].some(c=>c&&c.candidateType==='relay');
+    const rtt=pair&&pair.currentRoundTripTime?Math.round(pair.currentRoundTripTime*1000):'?';
+    const codec=(codecs[v.codecId]&&codecs[v.codecId].mimeType||'').replace('video/','');
+    $('qStat').textContent=`${v.frameWidth||'?'}×${v.frameHeight||'?'} · ${Math.round(v.framesPerSecond||0)} fps · ${(kbps/1000).toFixed(1)} Mbps · ${codec} · ${relay?'via relay':'direct'} · ping ${rtt} ms · loss ${loss}%`;
+  },2000);
+}
 const $=id=>document.getElementById(id);
-let peer=null,stream=null,viewers=new Map();
+let peer=null,stream=null,viewers=new Map(),conns=new Map();
+/* remote control (sharer side) */
+const HELPER_URL='ws://127.0.0.1:8765';
+let helper=null,ctlOn=false;
+function sendAll(m){conns.forEach(c=>{try{c.send(m)}catch(_){}})}
+function setCtl(on,msg,err){
+  ctlOn=on;
+  $('bAllow').textContent=on?'Stop remote control':'Allow remote control';
+  $('bAllow').classList.toggle('live',on);
+  stat($('cStat'),msg,err);
+  sendAll({t:'ctl',on});
+}
+function allowCtl(){
+  if(ctlOn){if(helper)helper.close();helper=null;setCtl(false,'Remote control: off.');return}
+  const vt=stream&&stream.getVideoTracks()[0];
+  const surf=vt&&vt.getSettings().displaySurface;
+  if(surf&&surf!=='monitor'){stat($('cStat'),'Remote control needs the <b>entire screen</b> shared. Stop and share again, choosing “Entire screen”.',true);return}
+  stat($('cStat'),'Connecting to the control helper on this PC… If Chrome asks to access devices on your local network, click Allow.');
+  let ws;
+  try{ws=new WebSocket(HELPER_URL)}catch(e){stat($('cStat'),'Cannot start the helper link: '+e.message,true);return}
+  const to=setTimeout(()=>{if(ws.readyState!==1){ws.close();stat($('cStat'),'Control helper not found. Run <b>tjshare_helper.py</b> on this PC (and approve this site in its window), then try again.',true)}},8000);
+  ws.onopen=()=>{clearTimeout(to);helper=ws;setCtl(true,'<b>Remote control ON.</b> Viewers can use your mouse and keyboard. Press Ctrl+Alt+Q on this PC to stop instantly.')};
+  ws.onclose=()=>{clearTimeout(to);if(helper===ws){helper=null;setCtl(false,'Remote control: off (helper closed).')}};
+  ws.onerror=()=>{};
+}
+$('bAllow').onclick=allowCtl;
+function onViewerData(d){
+  if(!ctlOn||!helper||helper.readyState!==1||!d||typeof d!=='object')return;
+  if(!['m','d','u','w','kd','ku','tx'].includes(d.t))return;
+  helper.send(JSON.stringify(d));
+}
 
 function tab(share){
   $('tShare').classList.toggle('on',share);$('tWatch').classList.toggle('on',!share);
@@ -131,21 +218,21 @@ function stat(el,msg,err){el.innerHTML=msg;el.classList.toggle('err',!!err)}
 
 /* ---------- Sharer ---------- */
 async function startShare(){
-  const hq=$('hq').checked;
+  const hq=QUAL[$('q').value]||QUAL.good;
   try{
     stream=await navigator.mediaDevices.getDisplayMedia({
-      video:{frameRate:{ideal:hq?30:15},width:{ideal:1920},height:{ideal:1080}},
+      video:{frameRate:{ideal:hq.fps,max:30},width:{ideal:hq.w,max:hq.w},height:{ideal:hq.h,max:hq.h},cursor:'always'},
       audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}
     });
   }catch(e){stat($('sStat'),'Sharing was cancelled or blocked: '+e.message,true);return}
   const vt=stream.getVideoTracks()[0];
-  if(vt&&'contentHint' in vt)vt.contentHint=hq?'motion':'detail';
+  if(vt&&'contentHint' in vt)vt.contentHint=hq.hint;
   vt.onended=stopShare;
   $('vLocal').srcObject=stream;$('oLocal').classList.add('hide');
   const hasAudio=stream.getAudioTracks().length>0;
   await loadIce();
   openPeer(hq,hasAudio,0);
-  $('bStart').disabled=true;$('bStop').disabled=false;
+  $('bStart').disabled=true;$('bStop').disabled=false;$('bAllow').disabled=false;
 }
 function openPeer(hq,hasAudio,tries){
   const code=String(Math.floor(100000+Math.random()*900000));
@@ -156,12 +243,14 @@ function openPeer(hq,hasAudio,tries){
   });
   peer.on('connection',conn=>{
     conn.on('open',()=>{
-      const call=peer.call(conn.peer,stream);
-      viewers.set(conn.peer,call);
+      const call=peer.call(conn.peer,stream,{sdpTransform:preferCodec});
+      viewers.set(conn.peer,call);conns.set(conn.peer,conn);
+      conn.on('data',onViewerData);
+      conn.send({t:'ctl',on:ctlOn});
       setBitrate(call,hq);
       upd();
       watchIce(call,()=>{viewers.delete(conn.peer);stat($('sStat'),'<b>Live.</b> A viewer tried to join but the connection failed. A TURN server is needed.',true)});
-      const drop=()=>{viewers.delete(conn.peer);upd()};
+      const drop=()=>{viewers.delete(conn.peer);conns.delete(conn.peer);upd()};
       conn.on('close',drop);call.on('close',drop);call.on('error',drop);
     });
   });
@@ -179,8 +268,10 @@ function setBitrate(call,hq){
       pc.getSenders().forEach(s=>{
         if(!s.track||s.track.kind!=='video')return;
         const p=s.getParameters();if(!p.encodings||!p.encodings.length)p.encodings=[{}];
-        p.encodings[0].maxBitrate=hq?3000000:1200000;
-        p.degradationPreference=hq?'maintain-framerate':'balanced';
+        p.encodings[0].maxBitrate=hq.br;
+        p.encodings[0].maxFramerate=hq.fps;
+        p.encodings[0].scaleResolutionDownBy=1;
+        p.degradationPreference=hq.deg;
         s.setParameters(p).catch(()=>{});
       });
     }
@@ -192,7 +283,10 @@ function upd(){
   stat($('sStat'),'<b>Live.</b> '+n+' viewer'+(n===1?'':'s')+' watching.');
 }
 function stopShare(){
-  viewers.forEach(c=>c.close());viewers.clear();
+  if(helper){helper.close();helper=null}
+  if(ctlOn)setCtl(false,'Remote control: off.');
+  $('bAllow').disabled=true;
+  viewers.forEach(c=>c.close());viewers.clear();conns.clear();
   if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
   if(peer)peer.destroy();peer=null;
   $('vLocal').srcObject=null;$('oLocal').classList.remove('hide');
@@ -218,14 +312,23 @@ async function join(){
     opened=true;
     stat($('wStat'),'Server reached. Asking the sharer…');
     const conn=peer.connect(PREFIX+code,{reliable:true});
-    conn.on('close',()=>{stat($('wStat'),'The share has ended.',true);$('bJoin').disabled=false;$('oRemote').classList.remove('hide')});
+    vConn=conn;
+    conn.on('data',d=>{
+      if(d&&d.t==='ctl'){
+        hostCtl=!!d.on;
+        $('bCtl').classList.toggle('hide',!hostCtl);
+        if(!hostCtl&&controlling)toggleCtl(false);
+      }
+    });
+    conn.on('close',()=>{stat($('wStat'),'The share has ended.',true);$('bJoin').disabled=false;$('oRemote').classList.remove('hide');hostCtl=false;$('bCtl').classList.add('hide');toggleCtl(false)});
     setTimeout(()=>{if(!gotCall){stat($('wStat'),'The sharer did not answer. The direct link between your networks is blocked, so a TURN server is needed.',true);$('bJoin').disabled=false}},15000);
   });
   peer.on('call',call=>{
     gotCall=true;
     stat($('wStat'),'Sharer found. Connecting video…');
     watchIce(call,()=>{stat($('wStat'),NEED_TURN,true);$('bJoin').disabled=false});
-    call.answer();
+    call.answer(undefined,{sdpTransform:preferCodec});
+    startStats(call);
     call.on('stream',s=>{
       const v=$('vRemote');v.srcObject=s;v.play().catch(()=>{});
       $('oRemote').classList.add('hide');
@@ -240,6 +343,59 @@ async function join(){
     $('bJoin').disabled=false;
   });
 }
+/* remote control (viewer side) */
+let vConn=null,hostCtl=false,controlling=false,lastMove=null,raf=0;
+const send=m=>{if(controlling&&vConn&&vConn.open){try{vConn.send(m)}catch(_){}}};
+function toPos(e){
+  const v=$('vRemote'),r=v.getBoundingClientRect(),vw=v.videoWidth,vh=v.videoHeight;
+  if(!vw||!vh)return null;
+  const sc=Math.min(r.width/vw,r.height/vh),w=vw*sc,h=vh*sc;
+  const x=(e.clientX-r.left-(r.width-w)/2)/w,y=(e.clientY-r.top-(r.height-h)/2)/h;
+  if(x<0||x>1||y<0||y>1)return null;
+  return {x:+x.toFixed(5),y:+y.toFixed(5)};
+}
+function flushMove(){raf=0;if(lastMove){send({t:'m',...lastMove});lastMove=null}}
+const stage=$('stage');
+stage.addEventListener('pointermove',e=>{if(!controlling)return;const p=toPos(e);if(!p)return;lastMove=p;if(!raf)raf=requestAnimationFrame(flushMove)});
+stage.addEventListener('pointerdown',e=>{
+  if(!controlling)return;const p=toPos(e);if(!p)return;
+  e.preventDefault();stage.setPointerCapture?.(e.pointerId);
+  lastMove=null;send({t:'d',b:e.button<0?0:e.button,...p});
+});
+stage.addEventListener('pointerup',e=>{if(!controlling)return;const p=toPos(e)||{};e.preventDefault();send({t:'u',b:e.button<0?0:e.button,...p})});
+stage.addEventListener('contextmenu',e=>{if(controlling)e.preventDefault()});
+stage.addEventListener('wheel',e=>{if(!controlling)return;e.preventDefault();send({t:'w',dy:Math.round(e.deltaY),dx:Math.round(e.deltaX)})},{passive:false});
+const MODS=['Shift','Control','Alt','Meta'];
+function keyMsg(e,down){
+  const mod=e.ctrlKey||e.altKey||e.metaKey;
+  if(down&&e.key.length===1&&!mod)return {t:'tx',s:e.key};
+  if(!down&&e.key.length===1&&!mod)return null;
+  let k=e.key;
+  if(k.length===1){
+    const m=/^Key([A-Z])$/.exec(e.code)||/^Digit(\d)$/.exec(e.code);
+    k=m?m[1].toLowerCase():k.toLowerCase();
+  }
+  return {t:down?'kd':'ku',k};
+}
+function onKey(e){
+  if(!controlling)return;
+  if(e.target&&e.target.tagName==='INPUT')return;
+  const m=keyMsg(e,e.type==='keydown');
+  e.preventDefault();
+  if(m)send(m);
+}
+window.addEventListener('keydown',onKey);
+window.addEventListener('keyup',onKey);
+window.addEventListener('blur',()=>{if(controlling)MODS.forEach(k=>send({t:'ku',k}))});
+function toggleCtl(on){
+  controlling=on&&hostCtl;
+  stage.classList.toggle('controlling',controlling);
+  $('ctlBadge').classList.toggle('hide',!controlling);
+  $('bCtl').textContent=controlling?'Stop control':'Take control';
+  $('bCtl').classList.toggle('live',controlling);
+  if(controlling){$('bCtl').blur();stat($('wStat'),'<b>Controlling.</b> Your mouse and keyboard now work on the shared PC.')}
+}
+$('bCtl').onclick=()=>toggleCtl(!controlling);
 $('bJoin').onclick=join;
 $('inCode').addEventListener('keydown',e=>{if(e.key==='Enter')join()});
 $('bUnmute').onclick=()=>{const v=$('vRemote');v.muted=!v.muted;v.play().catch(()=>{});$('bUnmute').textContent=v.muted?'Turn sound on':'Mute'};
